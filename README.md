@@ -73,7 +73,7 @@ An entry is an accepted risk, never a fix, and it is only justified while no fix
 
 * **Go**: 1.26.x (go-base, from wolfi-base with the go-1.26 package)
 * **Go**: 1.27.x (go-base-1.27, from wolfi-base with the go-1.27 package)
-* **Node.js**: 24.18.x with npm 12.0.x (from wolfi-base with nodejs/npm packages)
+* **Node.js**: 24.x with npm 12.x (from wolfi-base with nodejs/npm packages). npm and node-gyp run on tar 8, and npm on a patched minimatch: the tar fixes of 2026-11-28 exist only in tar 8, which npm does not use yet, so `scripts/harden-npm-tar.cjs` ports their tar call sites at build time, installs the pinned, digest-verified packages, keeps the distro SBOM true, and self-tests the result before the image is published: npm pack and install, integrity refusal over HTTP, from a registry and past the end of an archive (no crash), and node-gyp's headers checksum. It refuses to run if a new npm changed one of those call sites.
 * **Python**: 3.13.x (from wolfi-base with the python-3.13 package)
 * **OpenJDK**: 17.x with Maven 3.9.8 (from wolfi-base with openjdk-17 package)
 * **Wolfi Base**: Latest minimal Linux distribution
