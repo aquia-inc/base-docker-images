@@ -28,7 +28,10 @@ RUN echo "cachebust=${CACHEBUST}" && \
 # call yet, so their tar call sites are ported (scripts/harden-npm-tar.cjs
 # says why and how). Each download is checked against a pinned digest, the
 # distro SBOM is kept true, and the build stops if npm changed under the port
-# or if the self-test (npm pack, npm install, integrity refusal) fails.
+# or if the self-test fails: npm pack and install, a parse check of each edited
+# file, pacote's integrity refusal (past the end of an archive, over HTTP and
+# from a registry, five runs each, no crash) and node-gyp's headers checksum,
+# all against a server on 127.0.0.1.
 COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs
 RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs
 
@@ -44,8 +47,8 @@ RUN NODE_VERSION=$(cat /tmp/temp_node_version.txt) && \
 # Save Node.js version
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 RUN NODE_VERSION=$(node --version | sed 's/v//') && \
-    echo "nodejs_major_tag=$(echo $NODE_VERSION | cut -d'.' -f1)" > /tmp/versions.txt && \
-    echo "nodejs_minor_tag=$(echo $NODE_VERSION | cut -d'.' -f1-2)" >> /tmp/versions.txt && \
+    echo "nodejs_major_tag=$(echo "$NODE_VERSION" | cut -d'.' -f1)" > /tmp/versions.txt && \
+    echo "nodejs_minor_tag=$(echo "$NODE_VERSION" | cut -d'.' -f1-2)" >> /tmp/versions.txt && \
     echo "nodejs=$NODE_VERSION" >> /tmp/versions.txt
 
 RUN cat /tmp/versions.txt

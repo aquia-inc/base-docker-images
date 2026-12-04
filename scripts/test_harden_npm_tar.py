@@ -59,7 +59,8 @@ def spdx_entry(name, version, rel):
     }
 
 
-def make_root(base, tar_npm="7.5.21", tar_gyp="7.5.23", mini="11.0.7", sbom_tar="7.5.21"):
+def make_root(base, tar_npm="7.5.21", tar_gyp="7.5.23", mini="11.0.7", sbom_tar="7.5.21",
+              brace="5.0.12"):
     """A filesystem root as Wolfi installs npm-12 and node-gyp."""
     root = base / "root"
     files = {}
@@ -73,7 +74,7 @@ def make_root(base, tar_npm="7.5.21", tar_gyp="7.5.23", mini="11.0.7", sbom_tar=
     manifest(root / NPM / "node_modules/minimatch", "minimatch", mini)
     manifest(root / NPM / "node_modules/minimatch/node_modules/@isaacs/nonrecursive-glob-match",
              "@isaacs/nonrecursive-glob-match", "1.1.0")
-    manifest(root / NPM / "node_modules/brace-expansion", "brace-expansion", "5.0.12")
+    manifest(root / NPM / "node_modules/brace-expansion", "brace-expansion", brace)
     sbom = root / "var/lib/db/sbom"
     write(sbom / "npm-12-12.2.3-r2.spdx.json", json.dumps({"packages": [
         spdx_entry("tar", sbom_tar, f"{NPM}/node_modules/tar"),
@@ -121,6 +122,20 @@ def snapshot(root):
 
 def version(root, rel):
     return json.loads((root / rel / "package.json").read_text())["version"]
+
+
+def call_sites(root):
+    """The text of every call-site file, by path."""
+    return {edit["file"]: (root / edit["file"]).read_text() for edit in EDITS}
+
+
+def port_by_hand(root, files):
+    """Apply the port's own edits to the named call-site files, as a tree
+    that an earlier run (or upstream) already moved to tar 8 would hold."""
+    for edit in EDITS:
+        if edit["file"] in files:
+            target = root / edit["file"]
+            target.write_text(target.read_text().replace(edit["old"], edit["new"], 1))
 
 
 def test_ports_every_call_site_replaces_the_packages_and_keeps_the_sbom_true():
@@ -232,6 +247,101 @@ def test_npm_already_on_tar_8_needs_no_port():
         assert result.returncode == 0, result.stderr
         assert "no call site to port" in result.stdout
         assert snapshot(root) == before, "call sites of a tar 8 npm are never touched"
+
+
+def test_the_caret_range_of_a_dependency_is_enforced_at_both_ends():
+    # minimatch 11.0.10 needs brace-expansion ^5.0.12: below the range and
+    # the next major are refused before anything changes; the lowest
+    # version in the range and a later minor are accepted.
+    for brace, accepted in (("5.0.11", False), ("6.0.0", False), ("5.0.12", True), ("5.9.0", True)):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            root, (tarballs, pins) = make_root(base, brace=brace), make_tarballs(base)
+            before = snapshot(root)
+            result = run(root, tarballs, pins)
+            if accepted:
+                assert result.returncode == 0, (brace, result.stderr)
+            else:
+                assert result.returncode == 1, (brace, result.stdout)
+                assert f"brace-expansion@{brace} does not satisfy ^5.0.12" in result.stderr, brace
+                assert snapshot(root) == before, brace
+
+
+def test_a_replaced_package_without_an_sbom_entry_changes_nothing():
+    # The distro rewords the entry of npm's tar: the script cannot keep the
+    # SBOM true for it, so it refuses before the first write.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        root, (tarballs, pins) = make_root(base), make_tarballs(base)
+        sbom = root / "var/lib/db/sbom/npm-12-12.2.3-r2.spdx.json"
+        sbom.write_text(sbom.read_text().replace(
+            f"installed node module manifest file: {NPM}/node_modules/tar/package.json",
+            f"node module manifest (installed) {NPM}/node_modules/tar/package.json"))
+        before = snapshot(root)
+        result = run(root, tarballs, pins)
+        assert result.returncode == 1, result.stdout
+        assert f"no SPDX entry in var/lib/db/sbom names {NPM}/node_modules/tar/package.json" in result.stderr
+        assert snapshot(root) == before
+
+
+def test_a_bundled_tar_8_below_the_pin_stops_the_run():
+    # npm and node-gyp ship tar 8.0.4 with their own tar 8 call sites: the
+    # tar 7 anchors are gone, so the script refuses (fail closed) rather
+    # than swap the bundled tar under code it has not checked.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        root = make_root(base, tar_npm="8.0.4", tar_gyp="8.0.4", sbom_tar="8.0.4")
+        tarballs, pins = make_tarballs(base)
+        for rel in {edit["file"] for edit in EDITS}:
+            write(root / rel, "// upstream code written for tar 8\n")
+        before = snapshot(root)
+        result = run(root, tarballs, pins)
+        assert result.returncode == 1, result.stdout
+        assert "found 0 times" in result.stderr
+        assert snapshot(root) == before
+
+
+def test_call_sites_already_ported_are_left_alone_and_tar_still_replaced():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        root, (tarballs, pins) = make_root(base), make_tarballs(base)
+        port_by_hand(root, {edit["file"] for edit in EDITS})
+        before = call_sites(root)
+        result = run(root, tarballs, pins)
+        assert result.returncode == 0, result.stderr
+        assert call_sites(root) == before, "a ported call site is never edited again"
+        assert result.stdout.count("already ported:") == len(EDITS)
+        assert version(root, f"{NPM}/node_modules/tar") == "8.0.5"
+        assert version(root, f"{GYP}/node_modules/tar") == "8.0.5"
+
+
+def test_a_partly_ported_tree_gets_the_rest_ported():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        (base / "full").mkdir()
+        (base / "part").mkdir()
+        full = make_root(base / "full")
+        assert run(full, *make_tarballs(base / "full")).returncode == 0
+        part = make_root(base / "part")
+        port_by_hand(part, {EDITS[0]["file"]})
+        result = run(part, *make_tarballs(base / "part"))
+        assert result.returncode == 0, result.stderr
+        assert call_sites(part) == call_sites(full)
+
+
+def test_a_leftover_tar_7_call_site_next_to_the_port_is_ported_too():
+    # A file that holds the port and, elsewhere, the tar 7 call site again:
+    # it is not "already ported" - the leftover is ported, none remains.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        root, (tarballs, pins) = make_root(base), make_tarballs(base)
+        gyp = next(edit for edit in EDITS if edit["file"].startswith(GYP))
+        port_by_hand(root, {gyp["file"]})
+        target = root / gyp["file"]
+        target.write_text(target.read_text() + gyp["old"])
+        result = run(root, tarballs, pins)
+        assert result.returncode == 0, result.stderr
+        assert gyp["old"] not in target.read_text()
 
 
 def test_bad_usage_exits_2():

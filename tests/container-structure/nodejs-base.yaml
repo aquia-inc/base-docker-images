@@ -28,6 +28,8 @@ commandTests:
   # listing, the patchedDependencies strip, install from a tarball (bin mode,
   # .gitignore renamed to .npmignore), and npm diff of two tarballs and of an
   # installed package. Each marker is printed only when its check passed.
+  # The pack listing must report each file's size and mode (bin 0755, other
+  # files 0644) and the unpacked size as their sum, exactly as tar 7 did.
   - name: "npm packs, installs and diffs with tar 8"
     command: "sh"
     args:
@@ -41,11 +43,11 @@ commandTests:
         printf '{"name":"cst-pkg","version":"1.0.0","bin":{"cst-pkg":"cli.js"},"patchedDependencies":{}}' > package.json
         printf '#!/usr/bin/env node\n' > cli.js
         printf 'module.exports = 1\n' > lib/a.js
-        npm pack --dry-run > /tmp/cst/list.txt 2>&1
-        grep -q 'lib/a.js' /tmp/cst/list.txt && echo PACK_LIST_OK
+        npm pack --dry-run --json > /tmp/cst/pack.json 2>/dev/null
+        node -e 'const r = require("/tmp/cst/pack.json")["cst-pkg"]; const f = Object.fromEntries(r.files.map(x => [x.path, x])); process.exit(r.entryCount === 3 && Object.keys(f).sort().join() === "cli.js,lib/a.js,package.json" && f["cli.js"].size === 20 && f["cli.js"].mode === 0o755 && f["lib/a.js"].size === 19 && f["lib/a.js"].mode === 0o644 && f["package.json"].size > 0 && f["package.json"].mode === 0o644 && r.unpackedSize === r.files.reduce((n, x) => n + x.size, 0) ? 0 : 1)' && echo PACK_LIST_OK
         npm pack --pack-destination /tmp/cst > /dev/null 2>&1
         tar -xzf /tmp/cst/cst-pkg-1.0.0.tgz -C /tmp/cst/g
-        grep -q patchedDependencies /tmp/cst/g/package/package.json || echo PATCHED_DEPS_STRIPPED
+        node -e 'const m = require("/tmp/cst/g/package/package.json"); process.exit(m.name === "cst-pkg" && m.version === "1.0.0" && m.bin["cst-pkg"] === "cli.js" && !("patchedDependencies" in m) ? 0 : 1)' && echo PATCHED_DEPS_STRIPPED
         cd /tmp/cst/app
         printf '{"name":"app","version":"1.0.0"}' > package.json
         npm install --offline --no-audit --no-fund /tmp/cst/cst-pkg-1.0.0.tgz > /dev/null 2>&1

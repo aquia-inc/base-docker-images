@@ -24,14 +24,19 @@
  * Each edit is an exact text anchor that must occur once. A file that already
  * carries the new text is left alone, so the script can run twice. Anything
  * else - upstream changed a call site - stops the build (fail closed): the
- * port must then be re-checked against the new code. When npm and node-gyp
- * ship tar 8 themselves the script does nothing for tar, and it should then
- * be removed.
+ * port must then be re-checked against the new code. Once both bundled tars
+ * are at or above the pinned version the script does nothing for tar, and it
+ * should then be removed. A bundled tar 8 below the pin stops the build: its
+ * call sites no longer match the tar 7 anchors.
  *
  * tar 8 stops reading its input at the end of the archive and releases it.
  * npm checks a tarball's integrity, and node-gyp its checksum, only when the
  * stream ends, so both ports hand tar an iterator that leaves the stream open
  * and read the rest of the stream afterwards: a tampered tarball still fails.
+ * A stream error is never passed into tar's input: the input just ends, and
+ * the error is reported by the caller (pacote's race, node-gyp's pipeline).
+ * Passing it in aborts tar 8.0.5's gunzip with data in flight, which then
+ * throws an uncaught ERR_INVALID_STATE instead of npm's EINTEGRITY.
  *
  * Usage:
  *   node harden-npm-tar.cjs [--root DIR] [--tarballs DIR] [--pins FILE] [--self-test]
@@ -42,11 +47,18 @@
  *     --pins FILE     JSON {name: {version, integrity}} replacing the pinned
  *                     versions; for the unit tests only (the Dockerfile must
  *                     not pass it - test_dockerfile_invariants checks that)
- *     --self-test     after the change, pack and install a package with the
- *                     real npm, offline, and check pacote's integrity check
+ *     --self-test     after the change, run the real npm, pacote and node-gyp
+ *                     against a server on 127.0.0.1 (no other network): npm
+ *                     pack and install, a syntax check of every edited file,
+ *                     integrity refusal past the end of an archive, over HTTP
+ *                     and from a registry, a cut download, and node-gyp's
+ *                     checksum over a whole headers download (see selfTest)
  *
  * Inputs: the npm and node-gyp trees under --root; the two tarballs, each
- * verified against its pinned SRI sha512 before it is unpacked.
+ * verified against its pinned SRI sha512 before it is unpacked. The download
+ * from registry.npmjs.org runs over TLS 1.2 (the registry refuses TLS 1.3,
+ * measured 2026-12-04); the pinned digest, not the transport, is what makes
+ * a changed tarball impossible to unpack.
  * Outputs: edited call sites; replaced tar and minimatch directories; edited
  * SPDX documents; one log line per action on stdout.
  * Exit codes: 0 done (or nothing to do), 1 any failure (nothing is assumed),
@@ -57,8 +69,10 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const http = require('node:http')
+const zlib = require('node:zlib')
 const crypto = require('node:crypto')
-const { spawnSync } = require('node:child_process')
+const { spawn, spawnSync } = require('node:child_process')
 
 // The versions installed, pinned by the registry's own SRI digest
 // (dist.integrity), so a changed tarball can never be unpacked.
@@ -113,19 +127,27 @@ const EDITS = [
     // the end of the archive. The integrity of the tarball is checked when
     // its stream ends, so tar gets an iterator that leaves the stream open,
     // and the rest of the stream is read afterwards. A stream error rejects
-    // at once, as it did with tar 7.
-    const failed = new Promise((resolve, reject) => tarball.on('error', reject))
+    // at once, as it did with tar 7; it only ends tar's input (passed in, it
+    // would abort tar's gunzip mid-flight and crash the process), and it is
+    // not logged as a tar warning, which tar 7 never did either.
+    let streamFailed = false
+    const failed = new Promise((resolve, reject) => tarball.on('error', er => {
+      streamFailed = true
+      reject(er)
+    }))
     const chunks = tarball[Symbol.asyncIterator]()
     const input = {
       [Symbol.asyncIterator]: () => ({
-        next: () => chunks.next(),
+        next: () => chunks.next().catch(() => ({ value: undefined, done: true })),
         return: async () => ({ value: undefined, done: true }),
       }),
     }
     const work = tar.x({ ...this.#tarxOptions({ cwd: dest }), input })
       .catch(er => {
-        log.warn('tar', er.message)
-        log.silly('tar', er)
+        if (!streamFailed) {
+          log.warn('tar', er.message)
+          log.silly('tar', er)
+        }
         throw er
       })
       .then(async () => {
@@ -320,7 +342,9 @@ const { Readable } = require('node:stream') // tar 8 (${MARK})
 `,
     new: `              // tar 8 (${MARK}): extract() reads the chunks as its input
               // and releases it at the end of the archive; the rest is read
-              // so that the checksum covers the whole download
+              // so that the checksum covers the whole download. A download
+              // error only ends tar's input (passed in, it would abort tar's
+              // gunzip mid-flight); the pipeline still reports it.
               async function (source) {
                 const chunks = source[Symbol.asyncIterator]()
                 await tar.extract({
@@ -330,7 +354,7 @@ const { Readable } = require('node:stream') // tar 8 (${MARK})
                   onwarn,
                   input: {
                     [Symbol.asyncIterator]: () => ({
-                      next: () => chunks.next(),
+                      next: () => chunks.next().catch(() => ({ value: undefined, done: true })),
                       return: async () => ({ value: undefined, done: true })
                     })
                   }
@@ -474,11 +498,13 @@ function checkDependencies (root, target, manifest) {
 }
 
 // Rewrite the SPDX entries that name a replaced package.json. With write
-// false it only checks that each entry still describes the old version.
+// false it only checks that each entry still describes the old version, and
+// that every replaced package has an entry at all.
 function rewriteSboms (root, changed, write = true) {
   const dir = path.join(root, SBOM_DIR)
   if (!fs.existsSync(dir)) { if (write) log(`no ${SBOM_DIR}; no SBOM to update`); return 0 }
   let count = 0
+  const matched = new Set()
   for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.spdx.json')).sort()) {
     const file = path.join(dir, name)
     const raw = fs.readFileSync(file, 'utf8')
@@ -488,6 +514,7 @@ function rewriteSboms (root, changed, write = true) {
       const info = pkg.sourceInfo || ''
       const hit = changed.find(c => info.endsWith(`: ${c.dir}/package.json`))
       if (!hit) continue
+      matched.add(hit.dir)
       if (pkg.versionInfo !== hit.from) {
         refuse(`${name}: ${pkg.name} is ${pkg.versionInfo}, expected ${hit.from} before the change`)
       }
@@ -506,21 +533,130 @@ function rewriteSboms (root, changed, write = true) {
       fs.writeFileSync(file, JSON.stringify(doc, null, indent) + (raw.endsWith('\n') ? '\n' : ''))
     }
   }
+  // Fail closed: a replaced package that no SPDX entry names (the distro
+  // reworded or moved its entry) would leave the SBOM on the old version,
+  // and the CI guard skips entries whose wording it does not recognise.
+  const missing = changed.filter(c => !matched.has(c.dir))
+  if (missing.length) {
+    refuse(`no SPDX entry in ${SBOM_DIR} names ${missing.map(c => `${c.dir}/package.json`).join(', ')}; ` +
+      'the distro SBOM changed, so the SBOM rewrite must be re-checked')
+  }
   return count
 }
 
-// Pack and install a small package with the real npm, offline, then make
-// pacote refuse a tarball whose integrity does not match.
-function selfTest (root) {
+// The self-test runs the image's real npm, pacote and node-gyp, each in a
+// child process that must end by itself (none calls process.exit, so a
+// handle left open shows up as a timeout), against a server on 127.0.0.1.
+// Every check runs and is logged; the build stops if any of them failed.
+const SELF_TIMEOUT_MS = 300000
+const WRONG_SRI = 'sha512-' + Buffer.alloc(64).toString('base64')
+const GYP_TARGET = '24.0.0'
+
+// One pacote.extract: prints {result, warnTar} as JSON, where warnTar counts
+// the warn-level 'tar' log events that npm would print.
+const PACOTE_CHILD = `'use strict'
+const [pacoteDir, spec, dest, opts] = process.argv.slice(2)
+let warnTar = 0
+process.on('log', (level, prefix) => { if (level === 'warn' && prefix === 'tar') warnTar++ })
+require(pacoteDir).extract(spec, dest, JSON.parse(opts)).then(
+  () => 'EXTRACTED',
+  er => 'ERR ' + (er.code || er.message)
+).then(result => { process.stdout.write(JSON.stringify({ result, warnTar }) + '\\n') })
+`
+
+// tar -cf of DIR/NAME into FILE, with the system tar.
+function tarCreate (file, dir, name) {
+  const r = spawnSync('tar', ['-cf', file, '-C', dir, name], { encoding: 'utf8' })
+  if (r.status !== 0) refuse(`self-test: making ${path.basename(file)} failed: ${r.stderr}`)
+  return fs.readFileSync(file)
+}
+
+// A gzip package tarball of about 140 KB that does not compress well, so it
+// is read in many chunks: tar is still inflating when the stream ends. (A
+// small tarball arrives in one chunk and cannot show the crash.)
+function bigPackage (work, name) {
+  const src = path.join(work, `src-${name}`)
+  fs.mkdirSync(path.join(src, 'package', 'lib'), { recursive: true })
+  fs.writeFileSync(path.join(src, 'package', 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
+  let text = ''
+  for (let i = 0; i < 4000; i++) text += crypto.createHash('sha256').update(`${name}${i}`).digest('hex')
+  fs.writeFileSync(path.join(src, 'package', 'lib', 'a.js'), `module.exports = '${text}'\n`)
+  return zlib.gzipSync(tarCreate(path.join(work, `${name}.tar`), src, 'package'))
+}
+
+async function selfTest (root) {
   const npmCli = path.join(root, NPM, 'bin', 'npm-cli.js')
+  const pacote = path.join(root, NPM, 'node_modules', 'pacote')
+  const gyp = path.join(root, GYP, 'bin', 'node-gyp.js')
   const work = fs.mkdtempSync(path.join(os.tmpdir(), `${MARK}-self-`))
-  const env = { ...process.env, npm_config_cache: path.join(work, 'cache'), npm_config_update_notifier: 'false' }
-  const run = (args, cwd) => {
-    const r = spawnSync(process.execPath, [npmCli, ...args], { cwd, env, encoding: 'utf8' })
-    if (r.status !== 0) refuse(`self-test: npm ${args.join(' ')} failed (${r.status}): ${r.stderr}`)
-    return r.stdout
+  // No proxy: every request of the self-test goes to 127.0.0.1.
+  const env = {
+    ...process.env,
+    npm_config_cache: path.join(work, 'cache'),
+    npm_config_update_notifier: 'false',
+    npm_config_proxy: '',
+    npm_config_https_proxy: '',
+    HTTP_PROXY: '',
+    HTTPS_PROXY: '',
+    http_proxy: '',
+    https_proxy: '',
   }
+  const children = new Set()
+  const runNode = (args, cwd) => new Promise(resolve => {
+    const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    children.add(child)
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    child.stdout.on('data', d => { stdout += d })
+    child.stderr.on('data', d => { stderr += d })
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, SELF_TIMEOUT_MS)
+    child.on('error', er => { stderr += String(er) })
+    child.on('close', code => {
+      clearTimeout(timer)
+      children.delete(child)
+      resolve({ code, timedOut, stdout, stderr })
+    })
+  })
+  const oneLine = (s, n) => s.trim().replace(/\s+/g, ' ').slice(-n)
+  const npm = async (args, cwd) => {
+    const r = await runNode([npmCli, ...args], cwd)
+    if (r.code !== 0) refuse(`self-test: npm ${args.join(' ')} failed (${r.code}): ${oneLine(r.stderr, 500)}`)
+  }
+  const failures = []
+  const check = (ok, what, detail) => {
+    if (ok) {
+      log(`self-test ok: ${what}`)
+    } else {
+      failures.push(`${what} (${detail})`)
+      log(`self-test FAILED: ${what} (${detail})`)
+    }
+  }
+  const childFile = path.join(work, 'pacote-child.cjs')
+  let dests = 0
+  const extract = async (spec, opts) => {
+    const n = ++dests
+    const dest = path.join(work, `x${n}`)
+    const r = await runNode([childFile, pacote, spec, dest,
+      JSON.stringify({ cache: path.join(work, `cache-x${n}`), fetchRetries: 0, ...opts })])
+    let out = {}
+    try { out = JSON.parse(r.stdout.trim().split('\n').pop()) } catch {}
+    const crashed = r.stderr.includes('ERR_INVALID_STATE')
+    const ended = !r.timedOut && r.code === 0 && !crashed
+    return {
+      dest,
+      result: out.result || '',
+      ok: want => ended && out.result === want,
+      ended,
+      warnTar: out.warnTar,
+      text: `exit ${r.timedOut ? 'TIMEOUT' : r.code}, ${out.result || 'no result'}, ` +
+        `${out.warnTar ?? '?'} tar warning(s)${r.stderr.trim() ? `, stderr: ${oneLine(r.stderr, 300)}` : ''}`,
+    }
+  }
+  let server = null
   try {
+    fs.writeFileSync(childFile, PACOTE_CHILD)
+    // npm pack and npm install of a small package, offline.
     const pkg = path.join(work, 'pkg')
     fs.mkdirSync(path.join(pkg, 'lib'), { recursive: true })
     fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({
@@ -528,45 +664,149 @@ function selfTest (root) {
     }))
     fs.writeFileSync(path.join(pkg, 'cli.js'), '#!/usr/bin/env node\nconsole.log("ok")\n', { mode: 0o644 })
     fs.writeFileSync(path.join(pkg, 'lib', 'a.js'), 'module.exports = 1\n')
-    run(['pack', '--pack-destination', work], pkg)
+    await npm(['pack', '--pack-destination', work], pkg)
     const tgz = path.join(work, `${MARK}-self-1.0.0.tgz`)
     const app = path.join(work, 'app')
     fs.mkdirSync(app)
     fs.writeFileSync(path.join(app, 'package.json'), '{"name":"app","version":"1.0.0"}')
-    run(['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', tgz], app)
+    await npm(['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', tgz], app)
     const installed = path.join(app, 'node_modules', `${MARK}-self`)
-    if (!fs.existsSync(path.join(installed, 'lib', 'a.js'))) refuse('self-test: lib/a.js not installed')
-    if (!(fs.statSync(path.join(installed, 'cli.js')).mode & 0o111)) refuse('self-test: bin is not executable')
-    // The integrity of a tarball is checked when its stream ends, after the
-    // end of the archive. An uncompressed archive followed by 40 MiB of
-    // padding is read in several chunks, so tar 8 sees the end of the archive
-    // long before the stream ends: only a port that reads the stream to its
-    // end refuses a wrong integrity here, and accepts the right one.
+    check(fs.existsSync(path.join(installed, 'lib', 'a.js')), 'npm pack and npm install a package', 'lib/a.js not installed')
+    check(fs.existsSync(path.join(installed, 'cli.js')) && (fs.statSync(path.join(installed, 'cli.js')).mode & 0o111),
+      'npm install makes the bin executable', 'cli.js is not executable')
+
+    // Every edited file still parses (some run only in rarely used commands).
+    for (const file of [...new Set(EDITS.map(e => e.file))]) {
+      const r = await runNode(['--check', path.join(root, file)])
+      check(r.code === 0, `${file} parses`, oneLine(r.stderr, 300))
+    }
+    // tar 8 listSync with entry.bytes(), as npm stage download reads the
+    // package.json of a tarball.
+    try {
+      const tar = require(path.join(root, NPM, 'node_modules', 'tar'))
+      let manifest = null
+      tar.listSync({
+        input: fs.readFileSync(tgz),
+        onentry (entry) {
+          if (entry.path === 'package/package.json') manifest = JSON.parse(Buffer.from(entry.bytes()).toString())
+        },
+      })
+      check(manifest && manifest.name === `${MARK}-self`, 'tar listSync reads a package.json with bytes()', JSON.stringify(manifest))
+    } catch (er) {
+      check(false, 'tar listSync reads a package.json with bytes()', er.message)
+    }
+
+    // Fixtures for the cases below, made before the server starts. An
+    // uncompressed archive followed by 40 MiB of padding is read in many
+    // chunks, so tar 8 sees the end of the archive long before the stream
+    // ends: only a port that reads the stream to its end checks it at all.
     const unpacked = path.join(work, 'unpacked')
     fs.mkdirSync(unpacked)
     const tr = spawnSync('tar', ['-xzf', tgz, '-C', unpacked], { encoding: 'utf8' })
     if (tr.status !== 0) refuse(`self-test: unpacking the packed tarball failed: ${tr.stderr}`)
     const padded = path.join(work, 'padded.tar')
-    const tc = spawnSync('tar', ['-cf', padded, '-C', unpacked, 'package'], { encoding: 'utf8' })
-    if (tc.status !== 0) refuse(`self-test: making the padded archive failed: ${tc.stderr}`)
+    tarCreate(padded, unpacked, 'package')
     fs.appendFileSync(padded, Buffer.alloc(40 * 1024 * 1024))
-    const pacote = path.join(root, NPM, 'node_modules', 'pacote')
-    const extractWith = (integrity, dest) => spawnSync(process.execPath, ['-e', `
-      require(${JSON.stringify(pacote)}).extract(${JSON.stringify(`file:${padded}`)}, ${JSON.stringify(dest)},
-        { integrity: ${JSON.stringify(integrity)}, cache: ${JSON.stringify(path.join(work, 'cache2'))} })
-        .then(() => { console.log('EXTRACTED'); process.exit(0) },
-              er => { console.log(er.code || er.message); process.exit(5) })
-    `], { encoding: 'utf8', env, timeout: 120000 })
-    const bad = extractWith('sha512-' + Buffer.alloc(64).toString('base64'), path.join(work, 'x1'))
-    if (bad.status !== 5 || bad.stdout.trim() !== 'EINTEGRITY') {
-      refuse(`self-test: a tarball with a wrong integrity was not refused (${bad.status}: ${bad.stdout.trim()})`)
+    const big = bigPackage(work, `${MARK}-l1`)
+    const headersDir = path.join(work, 'headers')
+    const include = path.join(headersDir, `node-v${GYP_TARGET}`, 'include', 'node')
+    fs.mkdirSync(include, { recursive: true })
+    fs.writeFileSync(path.join(include, 'node.h'), '#define HARDEN_NPM_TAR_SELF_TEST 1\n')
+    fs.writeFileSync(path.join(include, 'common.gypi'), '{}\n')
+    fs.writeFileSync(path.join(include, 'config.gypi'), '{}\n')
+    const headers = Buffer.concat([tarCreate(path.join(work, 'headers.tar'), headersDir, `node-v${GYP_TARGET}`),
+      Buffer.alloc(40 * 1024 * 1024)])
+    const headersName = `node-v${GYP_TARGET}-headers.tar.gz`
+    const headersSum = crypto.createHash('sha256').update(headers).digest('hex')
+
+    // The server: a tarball, the same tarball cut off mid-archive, a
+    // registry packument whose integrity is wrong, and two Node.js dist
+    // folders (right and wrong SHASUMS256.txt).
+    let base = ''
+    const body = (res, bytes, type = 'application/octet-stream') => {
+      res.writeHead(200, { 'content-type': type, 'content-length': bytes.length })
+      res.end(bytes)
     }
-    const good = extractWith(sri(fs.readFileSync(padded)), path.join(work, 'x2'))
-    if (good.status !== 0 || !fs.existsSync(path.join(work, 'x2', 'lib', 'a.js'))) {
-      refuse(`self-test: a tarball with the right integrity was not extracted (${good.status}: ${good.stdout.trim()})`)
+    const routes = {
+      '/big.tgz': (req, res) => body(res, big),
+      '/cut.tgz': (req, res) => {
+        res.writeHead(200, { 'content-length': big.length })
+        res.write(big.subarray(0, big.length >> 1))
+        setTimeout(() => req.socket.destroy(), 300).unref()
+      },
+      [`/${MARK}-l1`]: (req, res) => body(res, Buffer.from(JSON.stringify({
+        name: `${MARK}-l1`,
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': { name: `${MARK}-l1`, version: '1.0.0', dist: { tarball: `${base}/big.tgz`, integrity: WRONG_SRI } },
+        },
+      })), 'application/json'),
+      [`/gyp-ok/v${GYP_TARGET}/${headersName}`]: (req, res) => body(res, headers),
+      [`/gyp-ok/v${GYP_TARGET}/SHASUMS256.txt`]: (req, res) => body(res, Buffer.from(`${headersSum}  ${headersName}\n`)),
+      [`/gyp-bad/v${GYP_TARGET}/${headersName}`]: (req, res) => body(res, headers),
+      [`/gyp-bad/v${GYP_TARGET}/SHASUMS256.txt`]: (req, res) => body(res, Buffer.from(`${'0'.repeat(64)}  ${headersName}\n`)),
     }
-    log('self-test: npm pack and npm install work; past the end of an archive, a wrong integrity is refused (EINTEGRITY) and the right one accepted')
+    server = http.createServer((req, res) => {
+      const route = routes[req.url]
+      if (route) route(req, res)
+      else { res.writeHead(404); res.end() }
+    })
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    base = `http://127.0.0.1:${server.address().port}`
+
+    // 1. Past the end of an archive, a wrong integrity is refused and the
+    //    right one accepted.
+    let r = await extract(`file:${padded}`, { integrity: WRONG_SRI })
+    check(r.ok('ERR EINTEGRITY'), 'pacote refuses a wrong integrity found past the end of the archive', r.text)
+    r = await extract(`file:${padded}`, { integrity: sri(fs.readFileSync(padded)) })
+    check(r.ok('EXTRACTED') && fs.existsSync(path.join(r.dest, 'lib', 'a.js')),
+      'pacote extracts that archive with the right integrity', r.text)
+    // 2. A gzip tarball with a wrong integrity, over HTTP and from a
+    //    registry: EINTEGRITY every time, no crash, the child ends by itself.
+    //    The crash this guards against (a stream error passed into tar 8's
+    //    input) does not happen on every run, hence five runs of each.
+    for (let i = 1; i <= 5; i++) {
+      r = await extract(`${base}/big.tgz`, { integrity: WRONG_SRI })
+      check(r.ok('ERR EINTEGRITY'), `pacote refuses a wrong integrity over HTTP, run ${i} of 5`, r.text)
+    }
+    for (let i = 1; i <= 5; i++) {
+      r = await extract(`${MARK}-l1@1.0.0`, { registry: `${base}/` })
+      check(r.ok('ERR EINTEGRITY'), `pacote refuses a wrong integrity from a registry, run ${i} of 5`, r.text)
+    }
+    // 3. The right integrity with a cold cache: extracted, with no tar
+    //    warning (the cache miss is a stream error, never a tar problem).
+    r = await extract(`${base}/big.tgz`, { integrity: sri(big) })
+    check(r.ok('EXTRACTED') && r.warnTar === 0 && fs.existsSync(path.join(r.dest, 'lib', 'a.js')),
+      'pacote extracts over HTTP with a cold cache and logs no tar warning', r.text)
+    // 4. A download cut off mid-archive is refused, and the child ends.
+    r = await extract(`${base}/cut.tgz`, { integrity: sri(big) })
+    check(r.ended && r.result.startsWith('ERR '), 'pacote refuses a download cut off mid-archive', r.text)
+    // 5. node-gyp checks the headers checksum over the whole download (40
+    //    MiB of padding after the archive): installed when SHASUMS256.txt
+    //    matches, refused when it does not.
+    for (const kind of ['ok', 'bad']) {
+      const devdir = path.join(work, `gyp-${kind}`)
+      const g = await runNode([gyp, 'install', `--target=${GYP_TARGET}`, `--dist-url=${base}/gyp-${kind}`, `--devdir=${devdir}`])
+      const header = fs.existsSync(path.join(devdir, GYP_TARGET, 'include', 'node', 'node.h'))
+      const text = `exit ${g.timedOut ? 'TIMEOUT' : g.code}, node.h ${header ? 'installed' : 'absent'}, stderr: ${oneLine(g.stderr, 300)}`
+      if (kind === 'ok') {
+        check(!g.timedOut && g.code === 0 && header, 'node-gyp installs headers whose checksum matches', text)
+      } else {
+        check(!g.timedOut && g.code !== 0 && !header && g.stderr.includes('not match remote'),
+          'node-gyp refuses headers whose checksum does not match', text)
+      }
+    }
+    if (failures.length) refuse(`self-test: ${failures.length} check(s) failed: ${failures.join('; ')}`)
+    log('self-test: every check passed')
   } finally {
+    for (const child of children) child.kill('SIGKILL')
+    if (server) {
+      server.closeAllConnections()
+      server.close()
+    }
     fs.rmSync(work, { recursive: true, force: true })
   }
 }
@@ -630,7 +870,7 @@ async function main (argv) {
   for (const s of stale.filter(x => !x.stale)) log(`kept ${s.dir} ${s.from} (not older than ${s.to})`)
   const rewritten = rewriteSboms(root, changed)
   log(`done: ${changed.length} package(s) replaced, ${rewritten} SBOM entr${rewritten === 1 ? 'y' : 'ies'} updated`)
-  if (opt.selfTest) selfTest(root)
+  if (opt.selfTest) await selfTest(root)
   return 0
 }
 
