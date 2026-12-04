@@ -23,6 +23,15 @@ RUN echo "cachebust=${CACHEBUST}" && \
         | sed -E 's/-[0-9][^-]*-r[0-9]+$//' \
         | xargs -r apk add --no-cache --upgrade
 
+# Move npm and node-gyp onto tar 8 and update npm's bundled minimatch: the
+# tar CVE fixes exist only in tar 8, a new API that npm and node-gyp do not
+# call yet, so their tar call sites are ported (scripts/harden-npm-tar.cjs
+# says why and how). Each download is checked against a pinned digest, the
+# distro SBOM is kept true, and the build stops if npm changed under the port
+# or if the self-test (npm pack, npm install, integrity refusal) fails.
+COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs
+RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs
+
 # Extract Node.js version and save to file
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 RUN node --version | awk -F'v' '{print $2}' | tr -d '\n' > /tmp/temp_node_version.txt

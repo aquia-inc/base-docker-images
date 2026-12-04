@@ -17,6 +17,72 @@ commandTests:
     args: ["-un"]
     expectedOutput: ["nobody"]
 
+  # npm and node-gyp run on tar 8 and npm on minimatch 11.0.10
+  # (scripts/harden-npm-tar.cjs): the tar CVE fixes exist only in tar 8.
+  - name: "npm and node-gyp use the patched tar and minimatch"
+    command: "node"
+    args: ["-p", "['npm/node_modules/tar', 'node-gyp/node_modules/tar', 'npm/node_modules/minimatch'].map(p => require('/usr/lib/node_modules/' + p + '/package.json').version).join(' ')"]
+    expectedOutput: ["^8\\.0\\.5 8\\.0\\.5 11\\.0\\.10\\n?$"]
+
+  # Every path of npm that the tar 8 port touched, offline: pack and its
+  # listing, the patchedDependencies strip, install from a tarball (bin mode,
+  # .gitignore renamed to .npmignore), and npm diff of two tarballs and of an
+  # installed package. Each marker is printed only when its check passed.
+  - name: "npm packs, installs and diffs with tar 8"
+    command: "sh"
+    args:
+      - "-c"
+      - |
+        set -e
+        export npm_config_cache=/tmp/cst/cache npm_config_update_notifier=false
+        rm -rf /tmp/cst
+        mkdir -p /tmp/cst/pkg/lib /tmp/cst/app /tmp/cst/g
+        cd /tmp/cst/pkg
+        printf '{"name":"cst-pkg","version":"1.0.0","bin":{"cst-pkg":"cli.js"},"patchedDependencies":{}}' > package.json
+        printf '#!/usr/bin/env node\n' > cli.js
+        printf 'module.exports = 1\n' > lib/a.js
+        npm pack --dry-run > /tmp/cst/list.txt 2>&1
+        grep -q 'lib/a.js' /tmp/cst/list.txt && echo PACK_LIST_OK
+        npm pack --pack-destination /tmp/cst > /dev/null 2>&1
+        tar -xzf /tmp/cst/cst-pkg-1.0.0.tgz -C /tmp/cst/g
+        grep -q patchedDependencies /tmp/cst/g/package/package.json || echo PATCHED_DEPS_STRIPPED
+        cd /tmp/cst/app
+        printf '{"name":"app","version":"1.0.0"}' > package.json
+        npm install --offline --no-audit --no-fund /tmp/cst/cst-pkg-1.0.0.tgz > /dev/null 2>&1
+        test -x node_modules/cst-pkg/cli.js && test -f node_modules/cst-pkg/lib/a.js && echo INSTALL_OK
+        printf 'x\n' > /tmp/cst/g/package/.gitignore
+        printf 'module.exports = 2\n' > /tmp/cst/g/package/lib/a.js
+        sed -i 's/"1.0.0"/"1.0.1"/' /tmp/cst/g/package/package.json
+        tar -czf /tmp/cst/b.tgz -C /tmp/cst/g package
+        npm diff --offline --diff=/tmp/cst/cst-pkg-1.0.0.tgz --diff=/tmp/cst/b.tgz > /tmp/cst/d1.txt 2>&1
+        grep -q '^+module.exports = 2' /tmp/cst/d1.txt && echo DIFF_TARBALLS_OK
+        npm diff --offline --diff=./node_modules/cst-pkg --diff=/tmp/cst/b.tgz > /tmp/cst/d2.txt 2>&1
+        grep -q '^+module.exports = 2' /tmp/cst/d2.txt && echo DIFF_INSTALLED_OK
+        npm install --offline --no-audit --no-fund /tmp/cst/b.tgz > /dev/null 2>&1
+        test -f node_modules/cst-pkg/.npmignore && test ! -e node_modules/cst-pkg/.gitignore && echo GITIGNORE_RENAMED
+    expectedOutput:
+      - "PACK_LIST_OK"
+      - "PATCHED_DEPS_STRIPPED"
+      - "INSTALL_OK"
+      - "DIFF_TARBALLS_OK"
+      - "DIFF_INSTALLED_OK"
+      - "GITIGNORE_RENAMED"
+
+  - name: "node-gyp extracts a headers tarball with tar 8"
+    command: "sh"
+    args:
+      - "-c"
+      - |
+        set -e
+        rm -rf /tmp/gyp && mkdir -p /tmp/gyp/src/node-v24.0.0/include/node
+        printf '#define NODE_TEST 1\n' > /tmp/gyp/src/node-v24.0.0/include/node/node.h
+        printf '{}\n' > /tmp/gyp/src/node-v24.0.0/include/node/common.gypi
+        printf '{}\n' > /tmp/gyp/src/node-v24.0.0/include/node/config.gypi
+        tar -czf /tmp/gyp/headers.tgz -C /tmp/gyp/src node-v24.0.0
+        node /usr/lib/node_modules/node-gyp/bin/node-gyp.js install --target=24.0.0 --tarball=/tmp/gyp/headers.tgz --devdir=/tmp/gyp/dev > /tmp/gyp/log.txt 2>&1
+        test -f /tmp/gyp/dev/24.0.0/include/node/node.h && echo GYP_HEADERS_OK
+    expectedOutput: ["GYP_HEADERS_OK"]
+
 fileExistenceTests:
   - name: "Version file exists"
     path: "/tmp/versions.txt" 

@@ -36,6 +36,8 @@ on:
       - scripts/test_dockerfile_invariants.py
       - scripts/pr-gate.py
       - scripts/test_pr_gate.py
+      - scripts/harden-npm-tar.cjs
+      - scripts/test_harden_npm_tar.py
       - scripts/testdata/**
       - Dockerfile.*
       - .github/workflows/publish-base-images.yml
@@ -60,6 +62,8 @@ on:
       - scripts/test_dockerfile_invariants.py
       - scripts/pr-gate.py
       - scripts/test_pr_gate.py
+      - scripts/harden-npm-tar.cjs
+      - scripts/test_harden_npm_tar.py
       - scripts/testdata/**
       - Dockerfile.*
       - .github/workflows/publish-base-images.yml
@@ -127,3 +131,11 @@ jobs:
       # The judge of the pull request's required build checks (pr_gate).
       - name: Pull request gate tests
         run: python3 scripts/test_pr_gate.py
+
+      # The tar 8 port of npm and node-gyp in nodejs-base. The script runs
+      # under the image's Node.js; here under the runner's, which must be 22
+      # or later (the script refuses an older one, so the step fails).
+      - name: npm tar 8 port tests
+        run: |
+          node --version
+          python3 scripts/test_harden_npm_tar.py
