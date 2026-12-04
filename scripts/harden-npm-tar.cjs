@@ -34,7 +34,8 @@
  * stream ends, so both ports hand tar an iterator that leaves the stream open
  * and read the rest of the stream afterwards: a tampered tarball still fails.
  * A stream error is never passed into tar's input: the input just ends, and
- * the error is reported by the caller (pacote's race, node-gyp's pipeline).
+ * the error is still reported - pacote's port rejects with it, node-gyp's
+ * throws it after tar stops - including a stream torn down without an error.
  * Passing it in aborts tar 8.0.5's gunzip with data in flight, which then
  * throws an uncaught ERR_INVALID_STATE instead of npm's EINTEGRITY.
  *
@@ -131,16 +132,25 @@ const EDITS = [
     // and the rest of the stream is read afterwards. A stream error rejects
     // at once, as it did with tar 7; it only ends tar's input (passed in, it
     // would abort tar's gunzip mid-flight and crash the process), and it is
-    // not logged as a tar warning, which tar 7 never did either.
+    // not logged as a tar warning, which tar 7 never did either. Any failure
+    // of the stream rejects: an error event, or its iterator throwing (a
+    // stream torn down without an error), never a quiet partial extract.
     let streamFailed = false
-    const failed = new Promise((resolve, reject) => tarball.on('error', er => {
-      streamFailed = true
-      reject(er)
-    }))
+    let fail
+    const failed = new Promise((resolve, reject) => {
+      fail = er => {
+        streamFailed = true
+        reject(er)
+      }
+      tarball.on('error', fail)
+    })
     const chunks = tarball[Symbol.asyncIterator]()
     const input = {
       [Symbol.asyncIterator]: () => ({
-        next: () => chunks.next().catch(() => ({ value: undefined, done: true })),
+        next: () => chunks.next().catch(er => {
+          fail(er)
+          return { value: undefined, done: true }
+        }),
         return: async () => ({ value: undefined, done: true }),
       }),
     }
@@ -346,9 +356,10 @@ const { Readable } = require('node:stream') // tar 8 (${MARK})
               // and releases it at the end of the archive; the rest is read
               // so that the checksum covers the whole download. A download
               // error only ends tar's input (passed in, it would abort tar's
-              // gunzip mid-flight); the pipeline still reports it.
+              // gunzip mid-flight), and is thrown here once tar has stopped.
               async function (source) {
                 const chunks = source[Symbol.asyncIterator]()
+                let failure = null
                 await tar.extract({
                   strip: 1,
                   cwd: tarExtractDir,
@@ -356,11 +367,15 @@ const { Readable } = require('node:stream') // tar 8 (${MARK})
                   onwarn,
                   input: {
                     [Symbol.asyncIterator]: () => ({
-                      next: () => chunks.next().catch(() => ({ value: undefined, done: true })),
+                      next: () => chunks.next().catch(er => {
+                        failure = er
+                        return { value: undefined, done: true }
+                      }),
                       return: async () => ({ value: undefined, done: true })
                     })
                   }
-                })
+                }).catch(er => { throw failure || er })
+                if (failure) throw failure
                 while (!(await chunks.next()).done) {
                   // read to the end of the download
                 }
@@ -574,6 +589,20 @@ function tarCreate (file, dir, name) {
   return fs.readFileSync(file)
 }
 
+// The offset just past the last whole entry of an uncompressed tar archive
+// (where its end-of-archive blocks start): each entry is a 512-byte header,
+// whose size field (octal, bytes 124-135) gives the data blocks after it.
+function tarEntriesEnd (bytes) {
+  let offset = 0
+  while (offset + 512 <= bytes.length && bytes.subarray(offset, offset + 512).some(b => b !== 0)) {
+    const field = bytes.subarray(offset + 124, offset + 136).toString('ascii')
+    const nul = field.indexOf('\0')
+    const size = parseInt((nul < 0 ? field : field.slice(0, nul)).trim() || '0', 8)
+    offset += 512 + Math.ceil(size / 512) * 512
+  }
+  return offset
+}
+
 // A gzip package tarball of about 140 KB that does not compress well, so it
 // is read in many chunks: tar is still inflating when the stream ends. (A
 // small tarball arrives in one chunk and cannot show the crash.)
@@ -720,8 +749,10 @@ async function selfTest (root) {
     fs.writeFileSync(path.join(include, 'node.h'), '#define HARDEN_NPM_TAR_SELF_TEST 1\n')
     fs.writeFileSync(path.join(include, 'common.gypi'), '{}\n')
     fs.writeFileSync(path.join(include, 'config.gypi'), '{}\n')
-    const headers = Buffer.concat([tarCreate(path.join(work, 'headers.tar'), headersDir, `node-v${GYP_TARGET}`),
-      Buffer.alloc(40 * 1024 * 1024)])
+    const headersTar = tarCreate(path.join(work, 'headers.tar'), headersDir, `node-v${GYP_TARGET}`)
+    const headers = Buffer.concat([headersTar, Buffer.alloc(40 * 1024 * 1024)])
+    // Every whole entry and nothing after: tar alone is content with it.
+    const headersCut = tarEntriesEnd(headersTar)
     const headersName = `node-v${GYP_TARGET}-headers.tar.gz`
     const headersSum = crypto.createHash('sha256').update(headers).digest('hex')
 
@@ -753,6 +784,12 @@ async function selfTest (root) {
       [`/gyp-ok/v${GYP_TARGET}/SHASUMS256.txt`]: (req, res) => body(res, Buffer.from(`${headersSum}  ${headersName}\n`)),
       [`/gyp-bad/v${GYP_TARGET}/${headersName}`]: (req, res) => body(res, headers),
       [`/gyp-bad/v${GYP_TARGET}/SHASUMS256.txt`]: (req, res) => body(res, Buffer.from(`${'0'.repeat(64)}  ${headersName}\n`)),
+      [`/gyp-cut/v${GYP_TARGET}/${headersName}`]: (req, res) => {
+        res.writeHead(200, { 'content-length': headers.length })
+        res.write(headers.subarray(0, headersCut))
+        setTimeout(() => req.socket.destroy(), 300).unref()
+      },
+      [`/gyp-cut/v${GYP_TARGET}/SHASUMS256.txt`]: (req, res) => body(res, Buffer.from(`${headersSum}  ${headersName}\n`)),
     }
     server = http.createServer((req, res) => {
       const route = routes[req.url]
@@ -806,16 +843,20 @@ async function selfTest (root) {
     // 6. node-gyp checks the headers checksum over the whole download (40
     //    MiB of padding after the archive): installed when SHASUMS256.txt
     //    matches, refused when it does not.
-    for (const kind of ['ok', 'bad']) {
+    for (const kind of ['ok', 'bad', 'cut']) {
       const devdir = path.join(work, `gyp-${kind}`)
       const g = await runNode([gyp, 'install', `--target=${GYP_TARGET}`, `--dist-url=${base}/gyp-${kind}`, `--devdir=${devdir}`])
       const header = fs.existsSync(path.join(devdir, GYP_TARGET, 'include', 'node', 'node.h'))
       const text = `exit ${g.timedOut ? 'TIMEOUT' : g.code}, node.h ${header ? 'installed' : 'absent'}, stderr: ${oneLine(g.stderr, 300)}`
       if (kind === 'ok') {
         check(!g.timedOut && g.code === 0 && header, 'node-gyp installs headers whose checksum matches', text)
-      } else {
+      } else if (kind === 'bad') {
         check(!g.timedOut && g.code !== 0 && !header && g.stderr.includes('not match remote'),
           'node-gyp refuses headers whose checksum does not match', text)
+      } else {
+        // Cut after the last whole entry: tar is content, so only the
+        // download's own error can refuse it.
+        check(!g.timedOut && g.code !== 0 && !header, 'node-gyp refuses a headers download cut off on an entry boundary', text)
       }
     }
     if (failures.length) refuse(`self-test: ${failures.length} check(s) failed: ${failures.join('; ')}`)
