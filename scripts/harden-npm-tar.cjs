@@ -41,6 +41,7 @@
  *
  * Usage:
  *   node harden-npm-tar.cjs [--root DIR] [--tarballs DIR] [--pins FILE] [--self-test]
+ *                           [--self-test-deadline SECONDS]
  *     --root DIR      filesystem root holding usr/lib/node_modules and
  *                     var/lib/db/sbom (default /)
  *     --tarballs DIR  read tar-<v>.tgz and minimatch-<v>.tgz from DIR instead
@@ -53,7 +54,12 @@
  *                     pack and install, a syntax check of every edited file,
  *                     integrity refusal past the end of an archive, over HTTP
  *                     and from a registry, a cut download, and node-gyp's
- *                     checksum over a whole headers download (see selfTest)
+ *                     checksum over a whole headers download (see selfTest),
+ *                     all within one deadline of 300 s (a healthy run takes
+ *                     well under a minute)
+ *     --self-test-deadline SECONDS
+ *                     that deadline, 1-3600; for the unit tests only (the
+ *                     Dockerfile must not pass it)
  *
  * Inputs: the npm and node-gyp trees under --root; the two tarballs, each
  * verified against its pinned SRI sha512 before it is unpacked. The download
@@ -397,12 +403,17 @@ class Refusal extends Error {}
 const refuse = msg => { throw new Refusal(msg) }
 
 function parseArgs (argv) {
-  const opt = { root: '/', tarballs: null, pins: null, selfTest: false }
+  const opt = { root: '/', tarballs: null, pins: null, selfTest: false, deadline: SELF_TEST_DEADLINE_S }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--self-test') opt.selfTest = true
     else if (['--root', '--tarballs', '--pins'].includes(a) && i + 1 < argv.length) {
       opt[a.slice(2)] = argv[++i]
+    } else if (a === '--self-test-deadline' && i + 1 < argv.length) {
+      // Whole seconds, 1 to 3600; anything else is bad usage.
+      const s = argv[++i]
+      if (!/^[1-9][0-9]{0,3}$/.test(s) || Number(s) > 3600) return null
+      opt.deadline = Number(s)
     } else return null
   }
   return opt
@@ -563,9 +574,17 @@ function rewriteSboms (root, changed, write = true) {
 
 // The self-test runs the image's real npm, pacote and node-gyp, each in a
 // child process that must end by itself (none calls process.exit, so a
-// handle left open shows up as a timeout), against a server on 127.0.0.1.
+// handle left open shows up as a hang), against a server on 127.0.0.1.
 // Every check runs and is logged; the build stops if any of them failed.
-const SELF_TIMEOUT_MS = 300000
+// The self-test has ONE deadline, 300 s (a healthy run takes 4-6 s on arm64
+// and 25-32 s on emulated amd64). Every child process - node or the system
+// tar - gets the time left; when it runs out, the child's whole process
+// group is killed and the build stops at once, so a hang fails the build in
+// minutes, not hours (25 children with a timeout each could have taken two
+// hours). Even tar 8's listSync runs in a child, so a loop in the ported tar
+// is bounded too. Outside a child run only the fixture file writes, a gzip of
+// about 140 KB and the server on 127.0.0.1.
+const SELF_TEST_DEADLINE_S = 300
 const WRONG_SRI = 'sha512-' + Buffer.alloc(64).toString('base64')
 const GYP_TARGET = '24.0.0'
 const STAGE_ID = '6f1c2b8e-1d2a-4c3b-9e8f-0a1b2c3d4e5f'
@@ -582,10 +601,25 @@ require(pacoteDir).extract(spec, dest, JSON.parse(opts)).then(
 ).then(result => { process.stdout.write(JSON.stringify({ result, warnTar }) + '\\n') })
 `
 
-// tar -cf of DIR/NAME into FILE, with the system tar.
-function tarCreate (file, dir, name) {
-  const r = spawnSync('tar', ['-cf', file, '-C', dir, name], { encoding: 'utf8' })
-  if (r.status !== 0) refuse(`self-test: making ${path.basename(file)} failed: ${r.stderr}`)
+// tar 8's listSync with entry.bytes(), as npm stage download reads the
+// package.json of a tarball: prints that package.json (or null) as JSON.
+const LIST_CHILD = `'use strict'
+const fs = require('node:fs')
+const [tarDir, file] = process.argv.slice(2)
+let manifest = null
+require(tarDir).listSync({
+  input: fs.readFileSync(file),
+  onentry (entry) {
+    if (entry.path === 'package/package.json') manifest = JSON.parse(Buffer.from(entry.bytes()).toString())
+  },
+})
+process.stdout.write(JSON.stringify(manifest) + '\\n')
+`
+
+// tar -cf of DIR/NAME into FILE, with the system tar run by sysTar (the
+// self-test's runner, which bounds it by the deadline).
+async function tarCreate (file, dir, name, sysTar) {
+  await sysTar(['-cf', file, '-C', dir, name])
   return fs.readFileSync(file)
 }
 
@@ -606,17 +640,20 @@ function tarEntriesEnd (bytes) {
 // A gzip package tarball of about 140 KB that does not compress well, so it
 // is read in many chunks: tar is still inflating when the stream ends. (A
 // small tarball arrives in one chunk and cannot show the crash.)
-function bigPackage (work, name) {
+async function bigPackage (work, name, sysTar) {
   const src = path.join(work, `src-${name}`)
   fs.mkdirSync(path.join(src, 'package', 'lib'), { recursive: true })
   fs.writeFileSync(path.join(src, 'package', 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
   let text = ''
   for (let i = 0; i < 4000; i++) text += crypto.createHash('sha256').update(`${name}${i}`).digest('hex')
   fs.writeFileSync(path.join(src, 'package', 'lib', 'a.js'), `module.exports = '${text}'\n`)
-  return zlib.gzipSync(tarCreate(path.join(work, `${name}.tar`), src, 'package'))
+  return zlib.gzipSync(await tarCreate(path.join(work, `${name}.tar`), src, 'package', sysTar))
 }
 
-async function selfTest (root) {
+async function selfTest (root, deadlineS) {
+  // A monotonic clock: a wall-clock change cannot move the deadline.
+  const started = performance.now()
+  const deadline = started + deadlineS * 1000
   const npmCli = path.join(root, NPM, 'bin', 'npm-cli.js')
   const pacote = path.join(root, NPM, 'node_modules', 'pacote')
   const gyp = path.join(root, GYP, 'bin', 'node-gyp.js')
@@ -636,29 +673,85 @@ async function selfTest (root) {
     http_proxy: '',
     https_proxy: '',
   }
+  const oneLine = (s, n) => s.trim().replace(/\s+/g, ' ').slice(-n)
+  // A command for a message: file names instead of paths, and its head (the
+  // name of what ran), not its tail (a long integrity string).
+  const shown = (cmd, args) => [cmd, ...args.map(a => path.isAbsolute(a) ? path.basename(a) : a)]
+    .join(' ').replace(/\s+/g, ' ').slice(0, 200)
+  // How a child ended, for a check's detail: its exit code, or the signal
+  // that killed it.
+  const status = r => (r.code === null ? `signal ${r.signal}` : `exit ${r.code}`)
+  // A refusal needs a real, positive exit code: a child killed by a signal
+  // (code null) or one that never started (a negative code) refused nothing.
+  const refused = r => Number.isInteger(r.code) && r.code > 0
+  const failures = []
+  // Each child runs in its own process group (detached), so killing the
+  // group also kills anything it started; a grandchild left holding the
+  // pipes would otherwise outlive the child and keep its 'close' from firing.
   const children = new Set()
-  const runNode = (args, cwd) => new Promise(resolve => {
-    const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const killGroup = child => {
+    try { process.kill(-child.pid, 'SIGKILL') } catch {}
+  }
+  // A child in its own group misses the Ctrl-C (or the hangup) a terminal
+  // sends to ours: on SIGINT, SIGTERM or SIGHUP kill every group, then die of
+  // the same signal.
+  const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP']
+  const onSignal = sig => {
+    for (const child of children) killGroup(child)
+    process.kill(process.pid, sig)
+  }
+  for (const sig of SIGNALS) process.once(sig, onSignal)
+  // Past the deadline the build stops at once, naming what was running (or
+  // about to start) and every check that had already failed.
+  const expired = (what, running) => new Refusal(`self-test: stopped at the ${deadlineS} s deadline ` +
+    `${running ? 'while running' : 'before starting'} ${what}` +
+    (failures.length ? `; checks already failed: ${failures.join('; ')}` : ''))
+  // One child process (node, or the system tar), bounded by the time left.
+  const runChild = (cmd, name, args, cwd) => new Promise((resolve, reject) => {
+    const what = shown(name, args)
+    const left = deadline - performance.now()
+    if (left <= 0) {
+      reject(expired(what, false))
+      return
+    }
+    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
     children.add(child)
     let stdout = ''
     let stderr = ''
-    let timedOut = false
     child.stdout.on('data', d => { stdout += d })
     child.stderr.on('data', d => { stderr += d })
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, SELF_TIMEOUT_MS)
-    child.on('error', er => { stderr += String(er) })
-    child.on('close', code => {
-      clearTimeout(timer)
+    // The timer settles the promise itself: it never waits for 'close', and
+    // a child the deadline killed never comes back as a result.
+    const timer = setTimeout(() => {
+      killGroup(child)
       children.delete(child)
-      resolve({ code, timedOut, stdout, stderr })
+      child.stdout.destroy()
+      child.stderr.destroy()
+      reject(expired(what, true))
+    }, left)
+    child.on('error', er => { stderr += String(er) })
+    child.on('close', (code, signal) => {
+      clearTimeout(timer)
+      // The child has ended; anything it left running in its group (a
+      // grandchild that let go of the pipes) is killed now, so nothing the
+      // self-test started outlives it, on a passing run too.
+      killGroup(child)
+      children.delete(child)
+      resolve({ code, signal, stdout, stderr })
     })
   })
-  const oneLine = (s, n) => s.trim().replace(/\s+/g, ' ').slice(-n)
+  const runNode = (args, cwd) => runChild(process.execPath, 'node', args, cwd)
+  // The system tar that makes the fixtures, a child like the others: one
+  // that does not return is killed at the deadline with its whole group (a
+  // decompressor it started for -z included), and the build stops.
+  const sysTar = async args => {
+    const r = await runChild('tar', 'tar', args)
+    if (r.code !== 0) refuse(`self-test: ${shown('tar', args)} failed (${status(r)}): ${oneLine(r.stderr, 300)}`)
+  }
   const npm = async (args, cwd) => {
     const r = await runNode([npmCli, ...args], cwd)
-    if (r.code !== 0) refuse(`self-test: npm ${args.join(' ')} failed (${r.code}): ${oneLine(r.stderr, 500)}`)
+    if (r.code !== 0) refuse(`self-test: npm ${args.join(' ')} failed (${status(r)}): ${oneLine(r.stderr, 500)}`)
   }
-  const failures = []
   const check = (ok, what, detail) => {
     if (ok) {
       log(`self-test ok: ${what}`)
@@ -668,6 +761,7 @@ async function selfTest (root) {
     }
   }
   const childFile = path.join(work, 'pacote-child.cjs')
+  const listFile = path.join(work, 'list-child.cjs')
   let dests = 0
   const extract = async (spec, opts) => {
     const n = ++dests
@@ -677,20 +771,21 @@ async function selfTest (root) {
     let out = {}
     try { out = JSON.parse(r.stdout.trim().split('\n').pop()) } catch {}
     const crashed = r.stderr.includes('ERR_INVALID_STATE')
-    const ended = !r.timedOut && r.code === 0 && !crashed
+    const ended = r.code === 0 && !crashed
     return {
       dest,
       result: out.result || '',
       ok: want => ended && out.result === want,
       ended,
       warnTar: out.warnTar,
-      text: `exit ${r.timedOut ? 'TIMEOUT' : r.code}, ${out.result || 'no result'}, ` +
+      text: `${status(r)}, ${out.result || 'no result'}, ` +
         `${out.warnTar ?? '?'} tar warning(s)${r.stderr.trim() ? `, stderr: ${oneLine(r.stderr, 300)}` : ''}`,
     }
   }
   let server = null
   try {
     fs.writeFileSync(childFile, PACOTE_CHILD)
+    fs.writeFileSync(listFile, LIST_CHILD)
     // npm pack and npm install of a small package, offline.
     const pkg = path.join(work, 'pkg')
     fs.mkdirSync(path.join(pkg, 'lib'), { recursive: true })
@@ -716,20 +811,12 @@ async function selfTest (root) {
       check(r.code === 0, `${file} parses`, oneLine(r.stderr, 300))
     }
     // tar 8 listSync with entry.bytes(), as npm stage download reads the
-    // package.json of a tarball.
-    try {
-      const tar = require(path.join(root, NPM, 'node_modules', 'tar'))
-      let manifest = null
-      tar.listSync({
-        input: fs.readFileSync(tgz),
-        onentry (entry) {
-          if (entry.path === 'package/package.json') manifest = JSON.parse(Buffer.from(entry.bytes()).toString())
-        },
-      })
-      check(manifest && manifest.name === `${MARK}-self`, 'tar listSync reads a package.json with bytes()', JSON.stringify(manifest))
-    } catch (er) {
-      check(false, 'tar listSync reads a package.json with bytes()', er.message)
-    }
+    // package.json of a tarball: in a child, so the deadline bounds it.
+    const l = await runNode([listFile, path.join(root, NPM, 'node_modules', 'tar'), tgz])
+    let manifest = null
+    try { manifest = JSON.parse(l.stdout.trim().split('\n').pop()) } catch {}
+    check(l.code === 0 && manifest && manifest.name === `${MARK}-self`, 'tar listSync reads a package.json with bytes()',
+      `${status(l)}, ${JSON.stringify(manifest)}${l.stderr.trim() ? `, stderr: ${oneLine(l.stderr, 300)}` : ''}`)
 
     // Fixtures for the cases below, made before the server starts. An
     // uncompressed archive followed by 40 MiB of padding is read in many
@@ -737,19 +824,18 @@ async function selfTest (root) {
     // ends: only a port that reads the stream to its end checks it at all.
     const unpacked = path.join(work, 'unpacked')
     fs.mkdirSync(unpacked)
-    const tr = spawnSync('tar', ['-xzf', tgz, '-C', unpacked], { encoding: 'utf8' })
-    if (tr.status !== 0) refuse(`self-test: unpacking the packed tarball failed: ${tr.stderr}`)
+    await sysTar(['-xzf', tgz, '-C', unpacked])
     const padded = path.join(work, 'padded.tar')
-    tarCreate(padded, unpacked, 'package')
+    await tarCreate(padded, unpacked, 'package', sysTar)
     fs.appendFileSync(padded, Buffer.alloc(40 * 1024 * 1024))
-    const big = bigPackage(work, `${MARK}-l1`)
+    const big = await bigPackage(work, `${MARK}-l1`, sysTar)
     const headersDir = path.join(work, 'headers')
     const include = path.join(headersDir, `node-v${GYP_TARGET}`, 'include', 'node')
     fs.mkdirSync(include, { recursive: true })
     fs.writeFileSync(path.join(include, 'node.h'), '#define HARDEN_NPM_TAR_SELF_TEST 1\n')
     fs.writeFileSync(path.join(include, 'common.gypi'), '{}\n')
     fs.writeFileSync(path.join(include, 'config.gypi'), '{}\n')
-    const headersTar = tarCreate(path.join(work, 'headers.tar'), headersDir, `node-v${GYP_TARGET}`)
+    const headersTar = await tarCreate(path.join(work, 'headers.tar'), headersDir, `node-v${GYP_TARGET}`, sysTar)
     const headers = Buffer.concat([headersTar, Buffer.alloc(40 * 1024 * 1024)])
     // Every whole entry and nothing after: tar alone is content with it.
     const headersCut = tarEntriesEnd(headersTar)
@@ -837,9 +923,9 @@ async function selfTest (root) {
     fs.mkdirSync(stageDir)
     const s = await runNode([npmCli, 'stage', 'download', STAGE_ID, `--registry=${base}/`, '--json', '--fetch-retries=0'], stageDir)
     const saved = path.join(stageDir, `${MARK}-self-1.0.0-${STAGE_ID}.tgz`)
-    check(!s.timedOut && s.code === 0 && fs.existsSync(saved) && s.stdout.includes(`${MARK}-self`),
+    check(s.code === 0 && fs.existsSync(saved) && s.stdout.includes(`${MARK}-self`),
       'npm stage download reads, lists and saves a tarball',
-      `exit ${s.timedOut ? 'TIMEOUT' : s.code}, saved ${fs.existsSync(saved)}, stderr: ${oneLine(s.stderr, 300)}`)
+      `${status(s)}, saved ${fs.existsSync(saved)}, stderr: ${oneLine(s.stderr, 300)}`)
     // 6. node-gyp checks the headers checksum over the whole download (40
     //    MiB of padding after the archive): installed when SHASUMS256.txt
     //    matches, refused when it does not.
@@ -847,34 +933,39 @@ async function selfTest (root) {
       const devdir = path.join(work, `gyp-${kind}`)
       const g = await runNode([gyp, 'install', `--target=${GYP_TARGET}`, `--dist-url=${base}/gyp-${kind}`, `--devdir=${devdir}`])
       const header = fs.existsSync(path.join(devdir, GYP_TARGET, 'include', 'node', 'node.h'))
-      const text = `exit ${g.timedOut ? 'TIMEOUT' : g.code}, node.h ${header ? 'installed' : 'absent'}, stderr: ${oneLine(g.stderr, 300)}`
+      const text = `${status(g)}, node.h ${header ? 'installed' : 'absent'}, stderr: ${oneLine(g.stderr, 300)}`
       if (kind === 'ok') {
-        check(!g.timedOut && g.code === 0 && header, 'node-gyp installs headers whose checksum matches', text)
+        check(g.code === 0 && header, 'node-gyp installs headers whose checksum matches', text)
       } else if (kind === 'bad') {
-        check(!g.timedOut && g.code !== 0 && !header && g.stderr.includes('not match remote'),
+        check(refused(g) && !header && g.stderr.includes('not match remote'),
           'node-gyp refuses headers whose checksum does not match', text)
       } else {
         // Cut after the last whole entry: tar is content, so only the
-        // download's own error can refuse it.
-        check(!g.timedOut && g.code !== 0 && !header, 'node-gyp refuses a headers download cut off on an entry boundary', text)
+        // download's own error can refuse it (and node-gyp must report it
+        // with an exit code: a child killed by a signal refused nothing).
+        check(refused(g) && !header, 'node-gyp refuses a headers download cut off on an entry boundary', text)
       }
     }
     if (failures.length) refuse(`self-test: ${failures.length} check(s) failed: ${failures.join('; ')}`)
-    log('self-test: every check passed')
+    const took = ((performance.now() - started) / 1000).toFixed(1)
+    log(`self-test: every check passed in ${took} s (deadline ${deadlineS} s)`)
   } finally {
-    for (const child of children) child.kill('SIGKILL')
+    for (const child of children) killGroup(child)
+    for (const sig of SIGNALS) process.removeListener(sig, onSignal)
     if (server) {
       server.closeAllConnections()
       server.close()
     }
-    fs.rmSync(work, { recursive: true, force: true })
+    // A group killed at the deadline may still be exiting: retry the removal.
+    fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 })
   }
 }
 
 async function main (argv) {
   const opt = parseArgs(argv)
   if (!opt) {
-    process.stderr.write('usage: harden-npm-tar.cjs [--root DIR] [--tarballs DIR] [--pins FILE] [--self-test]\n')
+    process.stderr.write('usage: harden-npm-tar.cjs [--root DIR] [--tarballs DIR] [--pins FILE] [--self-test] ' +
+      '[--self-test-deadline SECONDS]\n')
     return 2
   }
   const root = path.resolve(opt.root)
@@ -930,7 +1021,7 @@ async function main (argv) {
   for (const s of stale.filter(x => !x.stale)) log(`kept ${s.dir} ${s.from} (not older than ${s.to})`)
   const rewritten = rewriteSboms(root, changed)
   log(`done: ${changed.length} package(s) replaced, ${rewritten} SBOM entr${rewritten === 1 ? 'y' : 'ies'} updated`)
-  if (opt.selfTest) await selfTest(root)
+  if (opt.selfTest) await selfTest(root, opt.deadline)
   return 0
 }
 
