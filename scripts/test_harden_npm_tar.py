@@ -33,6 +33,35 @@ def node_json(expr):
 
 
 EDITS = node_json(f"require({json.dumps(str(SCRIPT))}).EDITS")
+PINS = node_json(f"require({json.dumps(str(SCRIPT))}).PINS")
+STRUCTURE_TEST = HERE.parent / "tests/container-structure/nodejs-base.yaml"
+
+# A stand-in for npm, installed into a fixture tree by the self-test test:
+# just enough "pack" and "install" for the self-test to get past its first
+# two steps, so every later check runs (and fails, as the fixture has no
+# real pacote or node-gyp). Any other command exits 1.
+FAKE_NPM = """'use strict'
+const fs = require('node:fs')
+const path = require('node:path')
+const { execFileSync } = require('node:child_process')
+const [cmd, ...args] = process.argv.slice(2)
+if (cmd === 'pack') {
+  const dest = args[args.indexOf('--pack-destination') + 1]
+  const m = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+  const stage = fs.mkdtempSync(path.join(dest, 'stage-'))
+  fs.cpSync('.', path.join(stage, 'package'), { recursive: true })
+  execFileSync('tar', ['-czf', path.join(dest, m.name + '-' + m.version + '.tgz'), '-C', stage, 'package'])
+} else if (cmd === 'install') {
+  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'x-'))
+  execFileSync('tar', ['-xzf', args[args.length - 1], '-C', tmp])
+  const m = JSON.parse(fs.readFileSync(path.join(tmp, 'package', 'package.json'), 'utf8'))
+  fs.mkdirSync('node_modules', { recursive: true })
+  fs.renameSync(path.join(tmp, 'package'), path.join('node_modules', m.name))
+  for (const bin of Object.values(m.bin || {})) fs.chmodSync(path.join('node_modules', m.name, bin), 0o755)
+} else {
+  process.exit(1)
+}
+"""
 
 
 def write(path, text):
@@ -87,8 +116,10 @@ def make_root(base, tar_npm="7.5.21", tar_gyp="7.5.23", mini="11.0.7", sbom_tar=
     return root
 
 
-def make_tarballs(base, tar_version="8.0.5", mini_version="11.0.10", tamper=None):
-    """The replacement tarballs, and a pins file naming their digests."""
+def make_tarballs(base, tar_version="8.0.5", mini_version="11.0.10", tamper=None, holds=None):
+    """The replacement tarballs, and a pins file naming their digests.
+    holds maps a package name to the (name, version) its tarball really
+    holds, for tarballs that are not what their file name says."""
     out = base / "tarballs"
     out.mkdir()
     pins = {}
@@ -97,7 +128,8 @@ def make_tarballs(base, tar_version="8.0.5", mini_version="11.0.10", tamper=None
             ("minimatch", mini_version,
              {"brace-expansion": "^5.0.12", "@isaacs/nonrecursive-glob-match": "^1.1.0"})):
         src = base / f"src-{name}"
-        manifest(src / "package", name, version, dependencies=deps)
+        inner_name, inner_version = (holds or {}).get(name, (name, version))
+        manifest(src / "package", inner_name, inner_version, dependencies=deps)
         write(src / "package/index.js", f"new {name}\n")
         tgz = out / f"{name}-{version}.tgz"
         subprocess.run(["tar", "-czf", str(tgz), "-C", str(src), "package"], check=True)
@@ -165,6 +197,11 @@ def test_ports_every_call_site_replaces_the_packages_and_keeps_the_sbom_true():
         gyp_sbom = json.loads((root / "var/lib/db/sbom/node-gyp-13.1.0-r2.spdx.json").read_text())
         assert gyp_sbom["packages"][0]["versionInfo"] == "8.0.5"
         assert "3 SBOM entries updated" in result.stdout
+        # Each SPDX file keeps its layout: the indented one stays indented
+        # with its final newline, the one-line one gets no newline added.
+        npm_text = (root / "var/lib/db/sbom/npm-12-12.2.3-r2.spdx.json").read_text()
+        assert npm_text.startswith('{\n  "packages": [\n    {\n') and npm_text.endswith("}\n")
+        assert not (root / "var/lib/db/sbom/node-gyp-13.1.0-r2.spdx.json").read_text().endswith("\n")
 
 
 def test_a_second_run_changes_nothing():
@@ -344,9 +381,50 @@ def test_a_leftover_tar_7_call_site_next_to_the_port_is_ported_too():
         assert gyp["old"] not in target.read_text()
 
 
+def test_a_tarball_that_holds_another_package_or_version_changes_nothing():
+    # The digest matches the pin, but the package inside is not the one
+    # (or not the version) the file name and the pin say.
+    for holds, message in (({"tar": ("notar", "8.0.5")}, "tar tarball holds package notar"),
+                           ({"tar": ("tar", "8.0.4")}, "tar tarball is 8.0.4, not 8.0.5")):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            root, (tarballs, pins) = make_root(base), make_tarballs(base, holds=holds)
+            before = snapshot(root)
+            result = run(root, tarballs, pins)
+            assert result.returncode == 1, (holds, result.stdout)
+            assert message in result.stderr, (holds, result.stderr)
+            assert snapshot(root) == before, holds
+
+
+def test_the_self_test_runs_every_check_and_fails_the_run_when_one_fails():
+    # A fixture tree has a stand-in npm but no real pacote, node-gyp or tar,
+    # so the self-test gets past npm pack and install and every later check
+    # fails: the run must reach and log each of them, then exit 1.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        root, (tarballs, pins) = make_root(base), make_tarballs(base)
+        write(root / NPM / "bin/npm-cli.js", FAKE_NPM)
+        result = run(root, tarballs, pins, "--self-test")
+        assert result.returncode == 1, result.stdout
+        assert "self-test ok: npm pack and npm install a package" in result.stdout, result.stdout
+        failed = result.stdout.count("self-test FAILED:")
+        assert failed >= 15, result.stdout
+        assert f"self-test: {failed} check(s) failed" in result.stderr, result.stderr
+        assert "every check passed" not in result.stdout
+
+
+def test_the_structure_test_expects_the_pinned_versions():
+    # A pin bump must move the image's version check with it.
+    def escape(version):
+        return version.replace(".", "\\\\.")
+    tar, mini = escape(PINS["tar"]["version"]), escape(PINS["minimatch"]["version"])
+    assert f'"^{tar} {tar} {mini}\\\\n?$"' in STRUCTURE_TEST.read_text()
+
+
 def test_bad_usage_exits_2():
-    result = subprocess.run(["node", str(SCRIPT), "--bogus"], capture_output=True, text=True)
-    assert result.returncode == 2 and "usage:" in result.stderr
+    for args in (["--bogus"], ["--root"], ["--pins"]):
+        result = subprocess.run(["node", str(SCRIPT), *args], capture_output=True, text=True)
+        assert result.returncode == 2 and "usage:" in result.stderr, args
 
 
 def test_the_image_runs_it_with_the_self_test_and_the_real_pins():

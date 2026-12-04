@@ -56,9 +56,11 @@
  *
  * Inputs: the npm and node-gyp trees under --root; the two tarballs, each
  * verified against its pinned SRI sha512 before it is unpacked. The download
- * from registry.npmjs.org runs over TLS 1.2 (the registry refuses TLS 1.3,
- * measured 2026-12-04); the pinned digest, not the transport, is what makes
- * a changed tarball impossible to unpack.
+ * from registry.npmjs.org runs over TLS 1.2: the registry refused TLS 1.3
+ * when measured on 2026-12-04 from a developer host and from the image on
+ * both architectures (certificate CN=npmjs.org, issued by Google Trust
+ * Services; not measured from the CI runners). The pinned digest, not the
+ * transport, is what makes a changed tarball impossible to unpack.
  * Outputs: edited call sites; replaced tar and minimatch directories; edited
  * SPDX documents; one log line per action on stdout.
  * Exit codes: 0 done (or nothing to do), 1 any failure (nothing is assumed),
@@ -551,6 +553,7 @@ function rewriteSboms (root, changed, write = true) {
 const SELF_TIMEOUT_MS = 300000
 const WRONG_SRI = 'sha512-' + Buffer.alloc(64).toString('base64')
 const GYP_TARGET = '24.0.0'
+const STAGE_ID = '6f1c2b8e-1d2a-4c3b-9e8f-0a1b2c3d4e5f'
 
 // One pacote.extract: prints {result, warnTar} as JSON, where warnTar counts
 // the warn-level 'tar' log events that npm would print.
@@ -589,9 +592,12 @@ async function selfTest (root) {
   const pacote = path.join(root, NPM, 'node_modules', 'pacote')
   const gyp = path.join(root, GYP, 'bin', 'node-gyp.js')
   const work = fs.mkdtempSync(path.join(os.tmpdir(), `${MARK}-self-`))
-  // No proxy: every request of the self-test goes to 127.0.0.1.
+  // No proxy: every request of the self-test goes to 127.0.0.1. Node's
+  // compile cache (npm enables it) goes into the work directory too, so the
+  // build leaves no root-owned /tmp/node-compile-cache in the image.
   const env = {
     ...process.env,
+    NODE_COMPILE_CACHE: path.join(work, 'compile-cache'),
     npm_config_cache: path.join(work, 'cache'),
     npm_config_update_notifier: 'false',
     npm_config_proxy: '',
@@ -720,8 +726,9 @@ async function selfTest (root) {
     const headersSum = crypto.createHash('sha256').update(headers).digest('hex')
 
     // The server: a tarball, the same tarball cut off mid-archive, a
-    // registry packument whose integrity is wrong, and two Node.js dist
-    // folders (right and wrong SHASUMS256.txt).
+    // registry packument whose integrity is wrong, a staged package for npm
+    // stage download, and two Node.js dist folders (right and wrong
+    // SHASUMS256.txt).
     let base = ''
     const body = (res, bytes, type = 'application/octet-stream') => {
       res.writeHead(200, { 'content-type': type, 'content-length': bytes.length })
@@ -741,6 +748,7 @@ async function selfTest (root) {
           '1.0.0': { name: `${MARK}-l1`, version: '1.0.0', dist: { tarball: `${base}/big.tgz`, integrity: WRONG_SRI } },
         },
       })), 'application/json'),
+      [`/-/stage/${STAGE_ID}/tarball`]: (req, res) => body(res, fs.readFileSync(tgz)),
       [`/gyp-ok/v${GYP_TARGET}/${headersName}`]: (req, res) => body(res, headers),
       [`/gyp-ok/v${GYP_TARGET}/SHASUMS256.txt`]: (req, res) => body(res, Buffer.from(`${headersSum}  ${headersName}\n`)),
       [`/gyp-bad/v${GYP_TARGET}/${headersName}`]: (req, res) => body(res, headers),
@@ -781,10 +789,21 @@ async function selfTest (root) {
     r = await extract(`${base}/big.tgz`, { integrity: sri(big) })
     check(r.ok('EXTRACTED') && r.warnTar === 0 && fs.existsSync(path.join(r.dest, 'lib', 'a.js')),
       'pacote extracts over HTTP with a cold cache and logs no tar warning', r.text)
-    // 4. A download cut off mid-archive is refused, and the child ends.
+    // 4. A download cut off mid-archive is refused with the stream's own
+    //    error, ECONNRESET, exactly as with tar 7 (not with tar's view of a
+    //    truncated archive, TAR_BAD_ARCHIVE), and the child ends.
     r = await extract(`${base}/cut.tgz`, { integrity: sri(big) })
-    check(r.ended && r.result.startsWith('ERR '), 'pacote refuses a download cut off mid-archive', r.text)
-    // 5. node-gyp checks the headers checksum over the whole download (40
+    check(r.ended && r.result === 'ERR ECONNRESET', 'pacote refuses a download cut off mid-archive with the stream error', r.text)
+    // 5. npm stage download, which reads the package.json of a downloaded
+    //    tarball with listSync and entry.bytes(), saves and lists it.
+    const stageDir = path.join(work, 'stage')
+    fs.mkdirSync(stageDir)
+    const s = await runNode([npmCli, 'stage', 'download', STAGE_ID, `--registry=${base}/`, '--json', '--fetch-retries=0'], stageDir)
+    const saved = path.join(stageDir, `${MARK}-self-1.0.0-${STAGE_ID}.tgz`)
+    check(!s.timedOut && s.code === 0 && fs.existsSync(saved) && s.stdout.includes(`${MARK}-self`),
+      'npm stage download reads, lists and saves a tarball',
+      `exit ${s.timedOut ? 'TIMEOUT' : s.code}, saved ${fs.existsSync(saved)}, stderr: ${oneLine(s.stderr, 300)}`)
+    // 6. node-gyp checks the headers checksum over the whole download (40
     //    MiB of padding after the archive): installed when SHASUMS256.txt
     //    matches, refused when it does not.
     for (const kind of ['ok', 'bad']) {

@@ -87,8 +87,14 @@ commandTests:
 
 fileExistenceTests:
   - name: "Version file exists"
-    path: "/tmp/versions.txt" 
+    path: "/tmp/versions.txt"
     shouldExist: true
+
+  # The build's npm self-test keeps its files in its own work directory: no
+  # root-owned Node.js compile cache is left in the image.
+  - name: "No compile cache left by the build"
+    path: "/tmp/node-compile-cache"
+    shouldExist: false
 
 fileContentTests:
   - name: "Version file contains Node.js version"
