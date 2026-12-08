@@ -31,7 +31,8 @@ RUN echo "cachebust=${CACHEBUST}" && \
 # or if the self-test fails: npm pack and install, a parse check of each edited
 # file, pacote's integrity refusal (past the end of an archive, over HTTP and
 # from a registry, five runs each, no crash) and node-gyp's headers checksum,
-# all against a server on 127.0.0.1.
+# all against a server on 127.0.0.1 within one 5-minute deadline (a hang fails
+# the build then, with every process it started killed).
 COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs
 RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs
 
