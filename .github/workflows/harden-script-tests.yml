@@ -38,6 +38,13 @@ on:
       - scripts/test_pr_gate.py
       - scripts/harden-npm-tar.cjs
       - scripts/test_harden_npm_tar.py
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+# OVERRIDE:
+      - scripts/node-override-check.py
+      - scripts/test_node_override_check.py
+      - tests/container-structure/nodejs-base.yaml
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24
       - scripts/testdata/**
       - Dockerfile.*
       - .github/workflows/publish-base-images.yml
@@ -64,6 +71,13 @@ on:
       - scripts/test_pr_gate.py
       - scripts/harden-npm-tar.cjs
       - scripts/test_harden_npm_tar.py
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+# OVERRIDE:
+      - scripts/node-override-check.py
+      - scripts/test_node_override_check.py
+      - tests/container-structure/nodejs-base.yaml
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24
       - scripts/testdata/**
       - Dockerfile.*
       - .github/workflows/publish-base-images.yml
@@ -139,3 +153,12 @@ jobs:
         run: |
           node --version
           python3 scripts/test_harden_npm_tar.py
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+# OVERRIDE:
+
+      # The checks of nodejs-base's upstream Node.js override (expiry,
+      # Chainguard feed, security release floor) and its exact rollback.
+      - name: nodejs-base override checker tests
+        run: python3 scripts/test_node_override_check.py
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24

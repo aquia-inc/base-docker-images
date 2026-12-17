@@ -1,12 +1,71 @@
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+# OVERRIDE:
+# Chainguard's nodejs-24 lags the Node.js 24.24.0 security release
+# (CVE-2026-143941, -143942, -143943, -143948 HIGH; CVE-2026-143884, -143936,
+# -143937, -143938, -143940, -143947, -143949, -144275 MEDIUM), so the image
+# installs the official Node.js binary until Chainguard publishes
+# nodejs-24 >= 24.24.0. scripts/node-override-check.py and the
+# node-override-check workflow watch for that, for the expiry date in these
+# markers and for any newer Node.js 24 release, and alert (they do not gate
+# the publish); the rollback puts the ORIGINAL lines of every block back.
+# This stage fetches the release tarball and is discarded. Integrity: the
+# sha256 per architecture is the one in the release's SHASUMS256.txt, checked
+# against its GPG clearsignature by release key
+# 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 (listed in the nodejs/node README
+# and in nodejs/release-keys). Transport: HTTPS only, TLS 1.3 only, hybrid
+# X25519MLKEM768 key exchange only. The server's certificate is classical
+# ECDSA: a named exception to the post-quantum TLS rule, ending at rollback.
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd AS node-upstream
+ARG TARGETARCH
+RUN apk add --no-cache curl && \
+    node_version=24.24.0 && \
+    case "${TARGETARCH}" in \
+        amd64) arch=x64 sum=dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937 ;; \
+        arm64) arch=arm64 sum=b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8 ;; \
+        *) echo "no pinned Node.js tarball for TARGETARCH '${TARGETARCH}'" >&2; exit 1 ;; \
+    esac && \
+    curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.3 --curves X25519MLKEM768 \
+        --retry 3 -o /node.tar.gz \
+        "https://nodejs.org/dist/v${node_version}/node-v${node_version}-linux-${arch}.tar.gz" && \
+    printf '%s  /node.tar.gz\n' "${sum}" > /node.tar.gz.sha256 && \
+    sha256sum -c /node.tar.gz.sha256
+
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd AS builder
 
 ARG NODE_VERSION='nodejs~=24'
 # CACHEBUST busts the apk layer cache each run so daily rebuilds pick up package updates
 ARG CACHEBUST=unset
-# Install Node.js, npm and Yarn
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+#| # Install Node.js, npm and Yarn
+#| # Relax the exact "pkg=version" pins in /etc/apk/world so "apk upgrade" actually
+#| # applies security updates (the solver otherwise honours the pin and no-ops). The
+#| # "=[0-9]" anchor leaves fuzzy "=~" pins (e.g. nodejs=~24) alone.
+#| # The upgrade-by-name pipeline below sets pipefail inline (busybox ash supports
+#| # it); hadolint only recognises pipefail set by SHELL, and a SHELL change here
+#| # would also apply to the later RUNs.
+#| # hadolint ignore=DL4006,SC3040
+#| RUN echo "cachebust=${CACHEBUST}" && \
+#|     sed -i -E 's/=[0-9].*$//' /etc/apk/world && \
+#|     apk update && apk upgrade --no-cache && \
+#|     apk add --no-cache ${NODE_VERSION} yarn npm && \
+#|     # Upgrade by name every package still older than the repository offers (the
+#|     # publish gate's freshness list): a plain "apk upgrade" can leave a package
+#|     # pulled in by "apk add" behind, as libpng 1.6.59-r0 did when Wolfi split it.
+#|     apk update && \
+#|     set -o pipefail && apk version -l '<' | tail -n +2 | awk '{print $1}' \
+#|         | sed -E 's/-[0-9][^-]*-r[0-9]+$//' \
+#|         | xargs -r apk add --no-cache --upgrade
+# OVERRIDE:
+# Install Yarn, and libstdc++ for the upstream Node.js binary below (it links
+# libstdc++.so.6; Chainguard's nodejs-24 did not need it, and libgcc is already
+# in the base). npm and node-gyp are not installed (apk makes both depend on
+# Chainguard's nodejs-24).
 # Relax the exact "pkg=version" pins in /etc/apk/world so "apk upgrade" actually
 # applies security updates (the solver otherwise honours the pin and no-ops). The
-# "=[0-9]" anchor leaves fuzzy "=~" pins (e.g. nodejs=~24) alone.
+# "=[0-9]" anchor leaves fuzzy "=~" pins alone.
 # The upgrade-by-name pipeline below sets pipefail inline (busybox ash supports
 # it); hadolint only recognises pipefail set by SHELL, and a SHELL change here
 # would also apply to the later RUNs.
@@ -14,7 +73,7 @@ ARG CACHEBUST=unset
 RUN echo "cachebust=${CACHEBUST}" && \
     sed -i -E 's/=[0-9].*$//' /etc/apk/world && \
     apk update && apk upgrade --no-cache && \
-    apk add --no-cache ${NODE_VERSION} yarn npm && \
+    apk add --no-cache yarn libstdc++ && \
     # Upgrade by name every package still older than the repository offers (the
     # publish gate's freshness list): a plain "apk upgrade" can leave a package
     # pulled in by "apk add" behind, as libpng 1.6.59-r0 did when Wolfi split it.
@@ -22,19 +81,48 @@ RUN echo "cachebust=${CACHEBUST}" && \
     set -o pipefail && apk version -l '<' | tail -n +2 | awk '{print $1}' \
         | sed -E 's/-[0-9][^-]*-r[0-9]+$//' \
         | xargs -r apk add --no-cache --upgrade
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24
 
-# Move npm and node-gyp onto tar 8 and update npm's bundled minimatch: the
-# tar CVE fixes exist only in tar 8, a new API that npm and node-gyp do not
-# call yet, so their tar call sites are ported (scripts/harden-npm-tar.cjs
-# says why and how). Each download is checked against a pinned digest, the
-# distro SBOM is kept true, and the build stops if npm changed under the port
-# or if the self-test fails: npm pack and install, a parse check of each edited
-# file, pacote's integrity refusal (past the end of an archive, over HTTP and
-# from a registry, five runs each, no crash) and node-gyp's headers checksum,
-# all against a server on 127.0.0.1 within one 5-minute deadline (a hang fails
-# the build then, with every process it started killed).
-COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs
-RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+#| # Move npm and node-gyp onto tar 8 and update npm's bundled minimatch: the
+#| # tar CVE fixes exist only in tar 8, a new API that npm and node-gyp do not
+#| # call yet, so their tar call sites are ported (scripts/harden-npm-tar.cjs
+#| # says why and how). Each download is checked against a pinned digest, the
+#| # distro SBOM is kept true, and the build stops if npm changed under the port
+#| # or if the self-test fails: npm pack and install, a parse check of each edited
+#| # file, pacote's integrity refusal (past the end of an archive, over HTTP and
+#| # from a registry, five runs each, no crash) and node-gyp's headers checksum,
+#| # all against a server on 127.0.0.1 within one 5-minute deadline (a hang fails
+#| # the build then, with every process it started killed).
+#| COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs
+#| RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs
+# OVERRIDE:
+# Install the node binary alone from the verified tarball: no npm, npx or
+# corepack (the tarball bundles npm 11, a major version change with advisories
+# of its own) and no headers. The tarball is bind-mounted from the fetch stage,
+# so it is in no layer. The build stops unless the binary is the pinned version
+# built for this architecture. /usr/bin/node keeps the path Chainguard's
+# package used.
+ARG TARGETARCH
+RUN --mount=type=bind,from=node-upstream,source=/node.tar.gz,target=/tmp/node.tar.gz \
+    node_version=24.24.0 && \
+    case "${TARGETARCH}" in \
+        amd64) arch=x64 ;; \
+        arm64) arch=arm64 ;; \
+        *) echo "no Node.js build for TARGETARCH '${TARGETARCH}'" >&2; exit 1 ;; \
+    esac && \
+    dist="node-v${node_version}-linux-${arch}" && \
+    mkdir /tmp/node-dist && \
+    tar -xzf /tmp/node.tar.gz -C /tmp/node-dist "${dist}/bin/node" "${dist}/LICENSE" && \
+    install -D -m 0755 "/tmp/node-dist/${dist}/bin/node" /usr/local/bin/node && \
+    install -D -m 0644 "/tmp/node-dist/${dist}/LICENSE" /usr/local/share/licenses/nodejs/LICENSE && \
+    ln -s /usr/local/bin/node /usr/bin/node && \
+    rm -rf /tmp/node-dist && \
+    test "$(node --version)" = "v${node_version}" && \
+    test "$(node -p process.arch)" = "${arch}"
+LABEL com.aquia.temp-upstream-override="nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)"
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24
 
 # Extract Node.js version and save to file
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]

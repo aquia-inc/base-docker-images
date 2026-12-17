@@ -728,8 +728,33 @@ def test_bad_usage_exits_2():
         assert result.returncode == 2 and "usage:" in result.stderr, args
 
 
+# BEGIN TEMP-UPSTREAM-OVERRIDE nodejs-24 -> Node.js 24.24.0 (expires 2026-12-31)
+# ORIGINAL (restore verbatim on rollback):
+#| def test_the_image_runs_it_with_the_self_test_and_the_real_pins():
+#|     text = DOCKERFILE.read_text()
+#|     assert "COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs\n" in text
+#|     runs = [line for line in text.splitlines() if "harden-npm-tar.cjs" in line and line.startswith("RUN")]
+#|     assert runs == ["RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs"]
+#|     # The test-only options would let the build skip the pinned downloads or
+#|     # move the self-test deadline the owner set.
+#|     for option in ("--pins", "--tarballs", "--self-test-deadline"):
+#|         assert option not in text, option
+# OVERRIDE:
 def test_the_image_runs_it_with_the_self_test_and_the_real_pins():
+    # During the override npm and node-gyp are not in the image, so nothing
+    # runs the port: no live line may call it. Its COPY and RUN wait in the
+    # Dockerfile's ORIGINAL block and are checked as they will be after the
+    # rollback, read through the rollback itself, so a commented copy that
+    # merely contains the right text cannot pass.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("node_override_check", HERE / "node-override-check.py")
+    override = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(override)
     text = DOCKERFILE.read_text()
+    live = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    assert not [line for line in live if "harden-npm-tar" in line], "the port runs during the override"
+    assert override.blocks(text), "no override block: restore the ORIGINAL test"
+    text = override.restore(text)
     assert "COPY scripts/harden-npm-tar.cjs /tmp/harden-npm-tar.cjs\n" in text
     runs = [line for line in text.splitlines() if "harden-npm-tar.cjs" in line and line.startswith("RUN")]
     assert runs == ["RUN node /tmp/harden-npm-tar.cjs --self-test && rm -f /tmp/harden-npm-tar.cjs"]
@@ -737,6 +762,7 @@ def test_the_image_runs_it_with_the_self_test_and_the_real_pins():
     # move the self-test deadline the owner set.
     for option in ("--pins", "--tarballs", "--self-test-deadline"):
         assert option not in text, option
+# END TEMP-UPSTREAM-OVERRIDE nodejs-24
 
 
 if __name__ == "__main__":
