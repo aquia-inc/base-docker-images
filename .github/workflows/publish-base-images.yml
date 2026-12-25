@@ -165,7 +165,7 @@ jobs:
       # The SBOM generator. A release tag, so the installer is fetched from that
       # tag rather than from a branch, and the SBOMs name a reproducible version.
       # renovate: datasource=github-releases depName=anchore/syft
-      SYFT_VERSION: "v1.57.2"
+      SYFT_VERSION: "v1.58.0"
     strategy:
       # Independent legs. One architecture failing must not cancel the other and
       # hide its logs; nothing publishes until both pass anyway, because the
@@ -1613,7 +1613,7 @@ jobs:
       - name: Create GitHub Release
         id: release_try1
         continue-on-error: true
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ github.ref_name }}
           name: "Release ${{ steps.parse_tag_release.outputs.image-base-name }} ${{ steps.parse_tag_release.outputs.version }}"
@@ -1634,7 +1634,7 @@ jobs:
       # tag and updates it rather than creating a second one.
       - name: Create GitHub Release (retry)
         if: steps.release_try1.outcome == 'failure'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ github.ref_name }}
           name: "Release ${{ steps.parse_tag_release.outputs.image-base-name }} ${{ steps.parse_tag_release.outputs.version }}"
